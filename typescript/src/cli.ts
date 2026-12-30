@@ -427,7 +427,10 @@ type GlobalOptions = {
 const collect = (value: string, prev: string[] = []): string[] => [...prev, value];
 
 class Text {
-  constructor(readonly text: string) {}
+  constructor(
+    readonly text: string,
+    readonly sources = "",
+  ) {}
 }
 
 /**
@@ -1119,9 +1122,13 @@ function inText(cmd: { optsWithGlobals(): GlobalOptions }): boolean {
 }
 
 /** Print a command's result: its JSON, or in text mode its summary, falling back to JSON when it has none. */
-function printResult(cmd: { optsWithGlobals(): GlobalOptions }, result: unknown, started: number): Promise<void> {
+async function printResult(cmd: { optsWithGlobals(): GlobalOptions }, result: unknown, started: number): Promise<void> {
   const o = cmd.optsWithGlobals();
-  if (result instanceof Text) return writeOut(`${result.text}\n`);
+  if (result instanceof Text) {
+    await writeOut(`${result.text}\n`);
+    if (result.sources) note(cmd, `Sources:\n${result.sources}`);
+    return;
+  }
   if (!inText(cmd)) return writeOut(`${dumps(result)}\n`);
   const verbose = Number(o.verbose ?? 0);
   const quiet = o.quiet === true;
@@ -3643,7 +3650,7 @@ export function buildParser(): Command<[], GlobalOptions> {
         .argParser(choiceArg("--context-format", CONTEXT_FORMATS))
         .default("prompt"),
     )
-    .option("--context-only", "print only the context text, not the JSON result")
+    .option("--context-only", "print context to stdout and passage sources to stderr")
     .option("--numbered", "number each context record and list them in evidence")
     .option("--number-passages-only", "with --numbered, number only the source passages")
     .option("--explain", EXPLAIN)
@@ -3676,7 +3683,11 @@ export function buildParser(): Command<[], GlobalOptions> {
           source_ids: listOrNull(o.sourceId),
         });
         if (result.reason != null) note(cmd, `retrieve found no context: ${result.reason} (${location(cmd, g)})`);
-        return o.contextOnly ? new Text(result.context) : result;
+        if (!o.contextOnly) return result;
+        const sources = result.context_records
+          .filter((r) => r.kind === "passage")
+          .flatMap((r, i) => (r.source_id ? [`  #${r.n ?? i + 1} ${pyRepr(r.source_id)}`] : []));
+        return new Text(result.context, sources.join("\n"));
       }),
     );
   program

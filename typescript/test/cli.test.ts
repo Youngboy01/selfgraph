@@ -109,6 +109,28 @@ describe("built CLI against Kuzu", () => {
     for (const name of names) cli([...kuzu, ...ns, "entity", "create", "--name", name, "--type", "T"]);
   };
 
+  it("lists passage sources on stderr with --context-only", () => {
+    const store = [...kuzu, "--namespace", "billing"];
+    const files = {
+      "billing.md": "The billing service moved to Postgres in May.",
+      "infra.md": "The billing service runs on Kubernetes in June.",
+    };
+    const notes = join(tempDir("sg-context-"), "notes");
+    mkdirSync(notes);
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(notes, name), text);
+    expect(cli([...store, "sync", notes]).code).toBe(0);
+    const query = [...store, "retrieve", "billing service", "--context-only"];
+    const { out, err } = cli(query);
+    const lines = String(out).trimEnd().split("\n");
+    expect(lines).toHaveLength(Object.keys(files).length);
+    for (const [name, text] of Object.entries(files)) {
+      const number = lines.indexOf(`SOURCE | ${text}`) + 1;
+      expect(number).toBeGreaterThan(0);
+      expect(err).toContain(`  #${number} 'notes/${name}'\n`);
+    }
+    expect(cli(["--quiet", ...query])).toEqual({ code: 0, out, err: "" });
+  });
+
   it("names the namespace and the store in the retrieve note", () => {
     const path = join(dir, "empty-note.kuzu");
     const shown = cli(["--store", "kuzu", "--uri", path, "--namespace", "notes", "retrieve", "acme", "--context-only"]);
