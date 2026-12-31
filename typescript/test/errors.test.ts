@@ -52,6 +52,17 @@ import { errorLinks, freshGraphs, holdKuzuLock, KUZU_SPEC, uniqueNs, withKuzuVer
 import { callProviderMessage } from "./llmServer.js";
 
 const DOCS = readFileSync(new URL("../../docs/errors.md", import.meta.url), "utf8");
+function leaseClient(leaseMs?: number) {
+  const store = new HydraDBStore(CLOSED_PORT);
+  const setLease = vi.fn(async () => true);
+  const freeLease = vi.fn(async () => {});
+  const send = vi.fn(async () => ({ rows: [] }));
+  if (leaseMs !== undefined) Object.assign(store, { leaseMs });
+  Object.assign(store, { lease: async () => null, setLease, freeLease, inSession: send });
+  onTestFinished(() => store.close());
+  return { store, setLease, freeLease, send };
+}
+
 const CLOSED_PORT = "bolt://127.0.0.1:1";
 const PEOPLE = {
   entities: [
@@ -984,17 +995,6 @@ it("logs a failed batch endpoint lookup at debug", async () => {
   ]);
 });
 
-function leaseClient(leaseMs?: number) {
-  const store = new HydraDBStore(CLOSED_PORT);
-  const setLease = vi.fn(async () => true);
-  const freeLease = vi.fn(async () => {});
-  const send = vi.fn(async () => ({ rows: [] }));
-  if (leaseMs !== undefined) Object.assign(store, { leaseMs });
-  Object.assign(store, { lease: async () => null, setLease, freeLease, inSession: send });
-  onTestFinished(() => store.close());
-  return { store, setLease, freeLease, send };
-}
-
 it("takes a fresh HydraDB lease for a background transaction on the same client", async () => {
   const { store, setLease, freeLease } = leaseClient();
   const events = new EventEmitter();
@@ -1047,7 +1047,7 @@ it("stops a second HydraDB client when the write lease expires", async () => {
   expect(send).not.toHaveBeenCalled();
 });
 
-it.each([false, true])("stops a FalkorDB write once its lease is not renewed (joined %s)", async (joined) => {
+it("stops a FalkorDB write once its lease is not renewed", async () => {
   for (const renewal of [0, new Error("down"), 1]) {
     const sent: string[] = [];
     const query = async (text: string) => {
@@ -1071,14 +1071,17 @@ it.each([false, true])("stops a FalkorDB write once its lease is not renewed (jo
       const write = store.transaction(async (tx) => {
         await tx.runCypher("CREATE (:First)");
         await wait();
-        const client = joined ? new FalkorDBStore() : store;
-        if (joined) Object.assign(client, { connection: new Lazy(async () => ({ graph: { query }, client: {} })) });
-        await client.transaction((next) => next.runCypher("CREATE (:Late)"));
+        const second = new FalkorDBStore();
+        Object.assign(second, { connection: new Lazy(async () => ({ graph: { query }, client: {} })) });
+        const joined = second.transaction((next) => next.runCypher("CREATE (:Joined)"));
+        if (renewal === 1) await joined;
+        else await expect(joined).rejects.toMatchObject({ code: "write_conflict" });
+        await tx.runCypher("CREATE (:Late)");
       });
       if (renewal === 1) {
         await write;
         await store.readSnapshot(wait);
-        expect(sent).toEqual(["CREATE (:First)", "CREATE (:Late)"]);
+        expect(sent).toEqual(["CREATE (:First)", "CREATE (:Joined)", "CREATE (:Late)"]);
         continue;
       }
       await expect(write).rejects.toMatchObject({

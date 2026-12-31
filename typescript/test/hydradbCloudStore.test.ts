@@ -133,14 +133,16 @@ describe("HydraDBCloudStore", () => {
     const events = new EventEmitter();
     let task!: Promise<void>;
     await store.transaction(async () => {
-      task = once(events, "released").then(() =>
-        second.transaction((tx) => tx.upsertNode("default", "Entity", "x", { id: "x" })),
-      );
+      task = once(events, "released").then(async () => {
+        for (const client of [store, second]) {
+          await client.transaction((tx) => tx.upsertNode("default", "Entity", "x", { id: "x" }));
+        }
+      });
     });
     vi.advanceTimersByTime(60_000);
     events.emit("released");
     await task;
-    expect(sent.filter(({ query }) => query.startsWith("MERGE (l:_SgLease"))).toHaveLength(2);
+    expect(sent.filter(({ query }) => query.startsWith("MERGE (l:_SgLease"))).toHaveLength(3);
     await second.close();
   });
 
@@ -205,7 +207,7 @@ describe("HydraDBCloudStore", () => {
     expect(inspect(exc, { depth: 9 }) + JSON.stringify(exc.toJSON?.() ?? {})).not.toContain(KEY);
   });
 
-  it.each([false, true])("stops a writer that lost its lease before its next batch (joined %s)", async (joined) => {
+  it("stops a writer that lost its lease before its next batch", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
     const lease = { holder: "", expired: false };
     const written: [string, string][] = [];
@@ -255,7 +257,10 @@ describe("HydraDBCloudStore", () => {
       vi.advanceTimersByTime(10_000);
       await vi.waitFor(() => expect(renewed).toBe(1));
       await new Promise((settled) => setImmediate(settled));
-      await (joined ? b : a).transaction((next) => next.upsertNode("default", "Chunk", "a-2", { id: "a-2" }));
+      await expect(
+        b.transaction((next) => next.upsertNode("default", "Chunk", "a-2", { id: "a-2" })),
+      ).rejects.toMatchObject({ code: "write_conflict" });
+      await a.transaction((next) => next.upsertNode("default", "Chunk", "a-2", { id: "a-2" }));
     });
     await expect(first).rejects.toMatchObject({ code: "write_conflict" });
     expect(written.some(([who, p]) => who === "Bearer key-b" && p.includes("from-b"))).toBe(true);

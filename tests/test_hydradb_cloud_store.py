@@ -160,8 +160,9 @@ def test_a_background_task_takes_a_fresh_lease_after_the_write_ends(lease_client
 
         async def later():
             await ended.wait()
-            async with second.transaction() as tx:
-                await tx.upsert_node("default", "Entity", "x", {"id": "x"})
+            for client in (store, second):
+                async with client.transaction() as tx:
+                    await tx.upsert_node("default", "Entity", "x", {"id": "x"})
 
         async with store.transaction():
             task = asyncio.create_task(later())
@@ -170,7 +171,7 @@ def test_a_background_task_takes_a_fresh_lease_after_the_write_ends(lease_client
         await task
 
     run(write())
-    assert sum(r["query"].startswith("MERGE (l:_SgLease") for r in sent) == 2
+    assert sum(r["query"].startswith("MERGE (l:_SgLease") for r in sent) == 3
 
 
 def test_a_joined_write_stops_when_its_owner_exits(lease_clients):
@@ -380,8 +381,7 @@ def test_a_server_message_that_echoes_the_key_hides_it(api):
     assert KEY not in f"{raised.value!s}{raised.value!r}{raised.value.to_dict()}"
 
 
-@pytest.mark.parametrize("joined", [False, True])
-def test_a_writer_that_lost_its_lease_stops_before_its_next_batch(monkeypatch, capsys, joined):
+def test_a_writer_that_lost_its_lease_stops_before_its_next_batch(monkeypatch, capsys):
     monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 300)
     lease = {"holder": "", "until": 0.0}
     failing, written = set(), []
@@ -435,7 +435,10 @@ def test_a_writer_that_lost_its_lease_stops_before_its_next_batch(monkeypatch, c
             paused.set()
             await asyncio.to_thread(other.join, 5)
             failing.discard("Bearer key-a")
-            await write(b if joined else a, "a-2")
+            with pytest.raises(TransientError) as lost:
+                await write(b, "a-2")
+            assert lost.value.code == "write_conflict"
+            await write(a, "a-2")
 
     try:
         with pytest.raises(TransientError) as raised:

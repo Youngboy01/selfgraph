@@ -262,8 +262,7 @@ def test_a_second_hydradb_client_stops_when_the_write_lease_expires(monkeypatch,
     second._fetch.assert_not_called()
 
 
-@pytest.mark.parametrize("joined", [False, True])
-def test_a_falkordb_write_stops_once_its_lease_is_not_renewed(monkeypatch, joined):
+def test_a_falkordb_write_stops_once_its_lease_is_not_renewed(monkeypatch):
     sent = []
 
     class Graph:
@@ -271,13 +270,23 @@ def test_a_falkordb_write_stops_once_its_lease_is_not_renewed(monkeypatch, joine
             sent.append(query)
             return types.SimpleNamespace(header=[], result_set=[])
 
-    async def write(store):
+    async def write(store, renewal):
         async with store.transaction():
             await store.run_cypher("CREATE (:First)")
             await asyncio.sleep(0.4)
-            client = _busy_falkordb(monkeypatch, Graph()) if joined else store
-            async with client.transaction() as tx:
-                await tx.run_cypher("CREATE (:Late)")
+            second = _busy_falkordb(monkeypatch, Graph())
+
+            async def joined():
+                async with second.transaction() as tx:
+                    await tx.run_cypher("CREATE (:Joined)")
+
+            if renewal == 1:
+                await joined()
+            else:
+                with pytest.raises(TransientError) as lost:
+                    await joined()
+                assert lost.value.code == "write_conflict"
+            await store.run_cypher("CREATE (:Late)")
 
     async def read(store):
         async with store.read_snapshot():
@@ -295,12 +304,12 @@ def test_a_falkordb_write_stops_once_its_lease_is_not_renewed(monkeypatch, joine
         store._db.connection = types.SimpleNamespace(execute_command=reply)
         sent.clear()
         if renewal == 1:
-            run(write(store))
+            run(write(store, renewal))
             run(read(store))
-            assert sent == ["CREATE (:First)", "CREATE (:Late)"]
+            assert sent == ["CREATE (:First)", "CREATE (:Joined)", "CREATE (:Late)"]
             continue
         with pytest.raises(TransientError) as caught:
-            run(write(store))
+            run(write(store, renewal))
         assert (caught.value.code, str(caught.value)) == (
             "write_conflict",
             "lost the write lease on FalkorDB graph selfgraph, so another writer may hold it; retry the write",
