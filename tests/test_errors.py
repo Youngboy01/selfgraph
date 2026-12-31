@@ -192,6 +192,31 @@ def lease_client(request):
     return client
 
 
+def test_a_joined_write_during_the_final_drain_reaches_hydradb(lease_client):
+    store = lease_client()
+
+    async def write():
+        draining = asyncio.Event()
+
+        async def child():
+            async with store.transaction() as tx:
+                await draining.wait()
+                await tx.upsert_node("ns", "Source", "second", {"id": "second"})
+
+        async def send(*args, **kwargs):
+            draining.set()
+            await task
+
+        store._fetch.side_effect = send
+        async with store.transaction() as tx:
+            await tx.upsert_node("ns", "Source", "first", {"id": "first"})
+            task = asyncio.create_task(child())
+        await task
+
+    run(asyncio.wait_for(write(), 5))
+    assert store._fetch.await_count == 2
+
+
 def test_a_background_hydradb_transaction_takes_its_own_lease(lease_client):
     store = lease_client()
 

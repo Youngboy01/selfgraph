@@ -1161,7 +1161,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
           throw exc;
         } finally {
           try {
-            await this.drain(queue);
+            while (queue.queued.length || queue.draining) await this.drain(queue);
           } finally {
             queue.store = undefined;
           }

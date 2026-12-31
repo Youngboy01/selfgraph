@@ -995,6 +995,26 @@ it("logs a failed batch endpoint lookup at debug", async () => {
   ]);
 });
 
+it("sends a joined write queued during the final HydraDB drain", async () => {
+  const { store, send } = leaseClient();
+  const events = new EventEmitter();
+  let task!: Promise<void>;
+  send.mockImplementationOnce(async () => {
+    events.emit("draining");
+    await task;
+    return { rows: [] };
+  });
+  await store.transaction(async (tx) => {
+    await tx.upsertNode("ns", "Source", "first", { id: "first" });
+    task = store.transaction(async (child) => {
+      await once(events, "draining");
+      await child.upsertNode("ns", "Source", "second", { id: "second" });
+    });
+  });
+  await task;
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
 it("takes a fresh HydraDB lease for a background transaction on the same client", async () => {
   const { store, setLease, freeLease } = leaseClient();
   const events = new EventEmitter();

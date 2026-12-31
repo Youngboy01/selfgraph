@@ -954,7 +954,8 @@ class HydraDBStore(AutoCommitStore):
                 raise
             finally:
                 try:
-                    await self._drain(queue)
+                    while queue.queued or queue.draining.locked():
+                        await self._drain(queue)
                 finally:
                     queue.store = None
                     _QUEUES.reset(token)
