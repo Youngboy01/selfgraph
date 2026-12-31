@@ -1,3 +1,4 @@
+import { EventEmitter, once } from "node:events";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { inspect } from "node:util";
@@ -125,6 +126,63 @@ describe("HydraDBCloudStore", () => {
     await second.close();
   });
 
+  it("takes a fresh lease in a background task after the write ends", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
+    const { sent, store } = await api(() => rows({ holder: "me" }));
+    const second = new HydraDBCloudStore("acme", { api_key: KEY, uri: store.uri });
+    const events = new EventEmitter();
+    let task!: Promise<void>;
+    await store.transaction(async () => {
+      task = once(events, "released").then(() =>
+        second.transaction((tx) => tx.upsertNode("default", "Entity", "x", { id: "x" })),
+      );
+    });
+    vi.advanceTimersByTime(60_000);
+    events.emit("released");
+    await task;
+    expect(sent.filter(({ query }) => query.startsWith("MERGE (l:_SgLease"))).toHaveLength(2);
+    await second.close();
+  });
+
+  it("stops a joined write when its owner exits", async () => {
+    const { sent, store } = await api(() => rows({ holder: "me" }));
+    const second = new HydraDBCloudStore("acme", { api_key: KEY, uri: store.uri });
+    const events = new EventEmitter();
+    const ready = once(events, "joined");
+    let task!: Promise<void>;
+    await store.transaction(async () => {
+      task = second.transaction(async (tx) => {
+        events.emit("joined");
+        await once(events, "released");
+        await tx.runCypher("CREATE (:Late)");
+      });
+      await ready;
+    });
+    events.emit("released");
+    await expect(task).rejects.toMatchObject({ code: "write_conflict" });
+    expect(sent.some(({ query }) => query.includes("CREATE (:Late)"))).toBe(false);
+    expect(sent.filter(({ query }) => query.startsWith("MERGE (l:_SgLease"))).toHaveLength(1);
+    await second.close();
+  });
+
+  it("blocks writes only on the graph that lost its lease", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
+    const { sent, store } = await api(() => rows({ holder: "me" }));
+    const second = new HydraDBCloudStore("acme", { api_key: KEY, uri: store.uri });
+    const other = new HydraDBCloudStore("other", { api_key: KEY, uri: store.uri });
+    await store.transaction(async () => {
+      vi.advanceTimersByTime(60_000);
+      await other.transaction(async (tx) => {
+        await tx.runCypher("CREATE (:Allowed)");
+        const late = second.transaction((joined) => joined.runCypher("CREATE (:Late)"));
+        await expect(late).rejects.toMatchObject({ code: "write_conflict" });
+      });
+    });
+    expect(sent.filter(({ query }) => !query.includes("_SgLease")).map(({ to }) => to[2])).toEqual(["other"]);
+    await second.close();
+    await other.close();
+  });
+
   it("fails a snapshot read that lost its lease", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
     const taken = [true];
@@ -147,7 +205,7 @@ describe("HydraDBCloudStore", () => {
     expect(inspect(exc, { depth: 9 }) + JSON.stringify(exc.toJSON?.() ?? {})).not.toContain(KEY);
   });
 
-  it("stops a writer that lost its lease before its next batch", async () => {
+  it.each([false, true])("stops a writer that lost its lease before its next batch (joined %s)", async (joined) => {
     vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
     const lease = { holder: "", expired: false };
     const written: [string, string][] = [];
@@ -197,7 +255,7 @@ describe("HydraDBCloudStore", () => {
       vi.advanceTimersByTime(10_000);
       await vi.waitFor(() => expect(renewed).toBe(1));
       await new Promise((settled) => setImmediate(settled));
-      await tx.upsertNode("default", "Chunk", "a-2", { id: "a-2" });
+      await (joined ? b : a).transaction((next) => next.upsertNode("default", "Chunk", "a-2", { id: "a-2" }));
     });
     await expect(first).rejects.toMatchObject({ code: "write_conflict" });
     expect(written.some(([who, p]) => who === "Bearer key-b" && p.includes("from-b"))).toBe(true);

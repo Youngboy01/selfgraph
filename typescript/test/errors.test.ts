@@ -1,3 +1,4 @@
+import { EventEmitter, once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -5,7 +6,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
 import neo4j, { type Driver } from "neo4j-driver";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 
 import { main } from "../src/cli.js";
@@ -983,7 +984,70 @@ it("logs a failed batch endpoint lookup at debug", async () => {
   ]);
 });
 
-it("stops a FalkorDB write once its lease is not renewed", async () => {
+function leaseClient(leaseMs?: number) {
+  const store = new HydraDBStore(CLOSED_PORT);
+  const setLease = vi.fn(async () => true);
+  const freeLease = vi.fn(async () => {});
+  const send = vi.fn(async () => ({ rows: [] }));
+  if (leaseMs !== undefined) Object.assign(store, { leaseMs });
+  Object.assign(store, { lease: async () => null, setLease, freeLease, inSession: send });
+  onTestFinished(() => store.close());
+  return { store, setLease, freeLease, send };
+}
+
+it("takes a fresh HydraDB lease for a background transaction on the same client", async () => {
+  const { store, setLease, freeLease } = leaseClient();
+  const events = new EventEmitter();
+  let task!: Promise<void>;
+  await store.transaction(async () => {
+    task = once(events, "released").then(() =>
+      store.transaction(async () => {
+        expect(setLease).toHaveBeenCalledTimes(2);
+      }),
+    );
+  });
+  events.emit("released");
+  await task;
+  expect(freeLease).toHaveBeenCalledTimes(2);
+});
+
+it.each(["same client", "second client", "queued before release"])(
+  "keeps a joined HydraDB write on its lease (%s)",
+  async (scenario) => {
+    const owner = leaseClient();
+    const { store, send } = scenario === "same client" ? owner : leaseClient();
+    const queuedBefore = scenario === "queued before release";
+    const events = new EventEmitter();
+    let task!: Promise<void>;
+    await owner.store.transaction(async () => {
+      const ready = once(events, "joined");
+      task = store.transaction(async (tx) => {
+        if (queuedBefore) await tx.upsertNode("ns", "Source", "x", { id: "x" });
+        events.emit("joined");
+        await once(events, "released");
+        if (!queuedBefore) await tx.upsertNode("ns", "Source", "x", { id: "x" });
+      });
+      await ready;
+    });
+    if (queuedBefore) await store.transaction(async () => {});
+    events.emit("released");
+    await expect(task).rejects.toMatchObject({ code: "write_conflict" });
+    expect(owner.send).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    await store.transaction((tx) => tx.upsertNode("ns", "Source", "fresh", { id: "fresh" }));
+    expect(send).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("stops a second HydraDB client when the write lease expires", async () => {
+  const { store: first } = leaseClient(0);
+  const { store: second, send } = leaseClient();
+  const write = first.transaction(() => second.transaction((tx) => tx.runCypher("CREATE (:Late)")));
+  await expect(write).rejects.toMatchObject({ code: "write_conflict" });
+  expect(send).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("stops a FalkorDB write once its lease is not renewed (joined %s)", async (joined) => {
   for (const renewal of [0, new Error("down"), 1]) {
     const sent: string[] = [];
     const query = async (text: string) => {
@@ -1007,7 +1071,9 @@ it("stops a FalkorDB write once its lease is not renewed", async () => {
       const write = store.transaction(async (tx) => {
         await tx.runCypher("CREATE (:First)");
         await wait();
-        await tx.runCypher("CREATE (:Late)");
+        const client = joined ? new FalkorDBStore() : store;
+        if (joined) Object.assign(client, { connection: new Lazy(async () => ({ graph: { query }, client: {} })) });
+        await client.transaction((next) => next.runCypher("CREATE (:Late)"));
       });
       if (renewal === 1) {
         await write;

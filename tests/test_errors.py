@@ -178,7 +178,92 @@ def test_falkordb_warns_once_when_it_cannot_read_the_resultset_size(monkeypatch,
     ]
 
 
-def test_a_falkordb_write_stops_once_its_lease_is_not_renewed(monkeypatch):
+@pytest.fixture
+def lease_client(request):
+    def client():
+        store = HydraDBStore(CLOSED_PORT)
+        store._lease = AsyncMock(return_value=None)
+        store._set_lease = AsyncMock(return_value=True)
+        store._free_lease = AsyncMock()
+        store._fetch = AsyncMock()
+        request.addfinalizer(lambda: run(store.close()))
+        return store
+
+    return client
+
+
+def test_a_background_hydradb_transaction_takes_its_own_lease(lease_client):
+    store = lease_client()
+
+    async def write():
+        ended = asyncio.Event()
+
+        async def later():
+            await ended.wait()
+            async with store.transaction():
+                assert store._set_lease.await_count == 2
+
+        async with store.transaction():
+            task = asyncio.create_task(later())
+        ended.set()
+        await task
+
+    run(write())
+    assert store._free_lease.await_count == 2
+
+
+@pytest.mark.parametrize("case", ["same_client", "second_client", "queued_before_release"])
+def test_a_joined_hydradb_write_cannot_escape_its_lease(lease_client, case):
+    owner = lease_client()
+    client = owner if case == "same_client" else lease_client()
+    queued_before = case == "queued_before_release"
+
+    async def write():
+        joined, released = asyncio.Event(), asyncio.Event()
+
+        async def child():
+            async with client.transaction() as tx:
+                if queued_before:
+                    await tx.upsert_node("ns", "Source", "x", {"id": "x"})
+                joined.set()
+                await released.wait()
+                if not queued_before:
+                    await tx.upsert_node("ns", "Source", "x", {"id": "x"})
+
+        async with owner.transaction():
+            task = asyncio.create_task(child())
+            await asyncio.wait_for(joined.wait(), 5)
+        if queued_before:
+            async with client.transaction():
+                pass
+        released.set()
+        with pytest.raises(TransientError) as raised:
+            await task
+        assert raised.value.code == "write_conflict"
+        client._fetch.assert_not_called()
+        async with client.transaction() as tx:
+            await tx.upsert_node("ns", "Source", "fresh", {"id": "fresh"})
+        client._fetch.assert_awaited_once()
+
+    run(write())
+
+
+def test_a_second_hydradb_client_stops_when_the_write_lease_expires(monkeypatch, lease_client):
+    monkeypatch.setattr("selfgraph.stores.hydradb._WRITE_LEASE_MS", 0)
+    first, second = lease_client(), lease_client()
+
+    async def write():
+        async with first.transaction(), second.transaction() as tx:
+            await tx.run_cypher("CREATE (:Late)")
+
+    with pytest.raises(TransientError) as caught:
+        run(write())
+    assert caught.value.code == "write_conflict"
+    second._fetch.assert_not_called()
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_a_falkordb_write_stops_once_its_lease_is_not_renewed(monkeypatch, joined):
     sent = []
 
     class Graph:
@@ -190,7 +275,9 @@ def test_a_falkordb_write_stops_once_its_lease_is_not_renewed(monkeypatch):
         async with store.transaction():
             await store.run_cypher("CREATE (:First)")
             await asyncio.sleep(0.4)
-            await store.run_cypher("CREATE (:Late)")
+            client = _busy_falkordb(monkeypatch, Graph()) if joined else store
+            async with client.transaction() as tx:
+                await tx.run_cypher("CREATE (:Late)")
 
     async def read(store):
         async with store.read_snapshot():

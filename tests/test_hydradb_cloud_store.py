@@ -142,6 +142,85 @@ def test_a_write_through_a_second_client_of_the_graph_joins_the_running_one(api)
     assert len([r for r in sent if r["query"].startswith("MERGE (l:_SgLease")]) == 1
 
 
+@pytest.fixture
+def lease_clients(api):
+    sent, _, store = api(lambda: rows({"holder": "me"}))
+    second = HydraDBCloudStore("acme", api_key=KEY, uri=store.uri)
+    yield sent, store, second
+    run(second.close())
+
+
+def test_a_background_task_takes_a_fresh_lease_after_the_write_ends(lease_clients, monkeypatch):
+    sent, store, second = lease_clients
+
+    monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 300)
+
+    async def write():
+        ended = asyncio.Event()
+
+        async def later():
+            await ended.wait()
+            async with second.transaction() as tx:
+                await tx.upsert_node("default", "Entity", "x", {"id": "x"})
+
+        async with store.transaction():
+            task = asyncio.create_task(later())
+        await asyncio.sleep(0.4)
+        ended.set()
+        await task
+
+    run(write())
+    assert sum(r["query"].startswith("MERGE (l:_SgLease") for r in sent) == 2
+
+
+def test_a_joined_write_stops_when_its_owner_exits(lease_clients):
+    sent, store, second = lease_clients
+
+    async def write():
+        joined, released = asyncio.Event(), asyncio.Event()
+
+        async def child():
+            async with second.transaction() as tx:
+                joined.set()
+                await released.wait()
+                await tx.run_cypher("CREATE (:Late)")
+
+        async with store.transaction():
+            task = asyncio.create_task(child())
+            await asyncio.wait_for(joined.wait(), 5)
+        released.set()
+        with pytest.raises(TransientError) as raised:
+            await task
+        assert raised.value.code == "write_conflict"
+
+    run(write())
+    assert not any("CREATE (:Late)" in r["query"] for r in sent)
+    assert sum(r["query"].startswith("MERGE (l:_SgLease") for r in sent) == 1
+
+
+def test_a_lost_lease_only_blocks_writes_to_its_graph(lease_clients, monkeypatch):
+    sent, store, second = lease_clients
+    other = HydraDBCloudStore("other", api_key=KEY, uri=store.uri)
+
+    async def write():
+        term = hydradb_cloud._WRITE_LEASE_MS
+        monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 0)
+        async with store.transaction():
+            monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", term)
+            async with other.transaction() as tx:
+                await tx.run_cypher("CREATE (:Allowed)")
+                with pytest.raises(TransientError) as raised:
+                    async with second.transaction() as joined:
+                        await joined.run_cypher("CREATE (:Late)")
+                assert raised.value.code == "write_conflict"
+
+    try:
+        run(write())
+        assert [r["database"] for r in sent if "_SgLease" not in r["query"]] == ["other"]
+    finally:
+        run(other.close())
+
+
 def test_a_snapshot_read_that_lost_its_lease_fails(api, monkeypatch):
     monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 300)
     taken = [True]
@@ -301,7 +380,8 @@ def test_a_server_message_that_echoes_the_key_hides_it(api):
     assert KEY not in f"{raised.value!s}{raised.value!r}{raised.value.to_dict()}"
 
 
-def test_a_writer_that_lost_its_lease_stops_before_its_next_batch(monkeypatch, capsys):
+@pytest.mark.parametrize("joined", [False, True])
+def test_a_writer_that_lost_its_lease_stops_before_its_next_batch(monkeypatch, capsys, joined):
     monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 300)
     lease = {"holder": "", "until": 0.0}
     failing, written = set(), []
@@ -355,7 +435,7 @@ def test_a_writer_that_lost_its_lease_stops_before_its_next_batch(monkeypatch, c
             paused.set()
             await asyncio.to_thread(other.join, 5)
             failing.discard("Bearer key-a")
-            await a.upsert_node("default", "Chunk", "a-2", {"id": "a-2"})
+            await write(b if joined else a, "a-2")
 
     try:
         with pytest.raises(TransientError) as raised:

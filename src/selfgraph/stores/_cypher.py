@@ -8,9 +8,9 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -588,15 +588,47 @@ class QueueLock:
         token.set_result(None)
 
 
-def check_lease(held: tuple[object, dict[str, float]] | None, store: object, target: str) -> None:
+_LEASES: ContextVar[tuple[dict[object, dict[str, float]], ...]] = ContextVar("selfgraph_leases", default=())
+
+
+@contextmanager
+def with_lease(scope: object, state: dict[str, float], *, owner: bool = True) -> Iterator[None]:
+    """Share a lease until the write ends, including in tasks that inherit its context.
+
+    @param scope (object): the server graph shared by the clients.
+    @param state (dict[str, float]): the deadline updated by lease renewals.
+    @param owner (bool): only the acquiring transaction closes the lease for all joined writes.
+    @return (Iterator[None]): the lifetime of this transaction's reference to the lease.
+    """
+    held = {scope: state}
+    token = _LEASES.set((*_LEASES.get(), held))
+    try:
+        yield
+    finally:
+        if owner:
+            state["closed"] = True
+        held.clear()
+        _LEASES.reset(token)
+
+
+def lease_for(scope: object) -> dict[str, float] | None:
+    """Find a graph's active lease, ignoring writes that have ended in the parent task.
+
+    @param scope (object): the server graph shared by the clients.
+    @return (dict[str, float] | None): the lease state if the graph is held.
+    """
+    return next((held[scope] for held in reversed(_LEASES.get()) if scope in held), None)
+
+
+def check_lease(scope: object, target: str) -> None:
     """Refuse the next statement of a write whose lease has expired or passed to another writer.
 
-    @param held (tuple[object, dict[str, float]] | None): the store and lease state of the write in progress, or None.
-    @param store (object): the store about to run a statement.
+    @param scope (object): the server graph shared by clients of this write.
     @param target (str): the leased graph, as the message names it.
     @return (None): nothing.
     """
-    if held is not None and held[0] is store and time.monotonic() >= held[1]["until"]:
+    state = lease_for(scope)
+    if state is not None and (state.get("closed") or time.monotonic() >= state["until"]):
         raise TransientError(
             f"lost the write lease on {target}, so another writer may hold it; retry the write", code="write_conflict"
         )
@@ -648,15 +680,20 @@ class AutoCommitStore(CypherRunner):
 
         @return (AsyncIterator[None]): held until exit.
         """
+        scope = self._scope()
+        state = lease_for(scope)
+        if state is not None:
+            with with_lease(scope, state, owner=False):
+                yield
+            return
         if self._joins():
             yield
             return
-        async with self.__dict__.setdefault("_write_lock", QueueLock()):
-            hold = [self._scope()]
+        async with self.__dict__.setdefault("_write_lock", QueueLock()), self._hold_writers():
+            hold = [scope]
             token = _IN_WRITE.set((*_IN_WRITE.get(), hold))
             try:
-                async with self._hold_writers():
-                    yield
+                yield
             finally:
                 hold.clear()
                 _IN_WRITE.reset(token)
