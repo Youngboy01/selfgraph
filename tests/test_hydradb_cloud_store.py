@@ -142,40 +142,10 @@ def test_a_write_through_a_second_client_of_the_graph_joins_the_running_one(api)
     assert len([r for r in sent if r["query"].startswith("MERGE (l:_SgLease")]) == 1
 
 
-@pytest.fixture
-def lease_clients(api):
+def test_joined_write_stops_on_owner_exit_while_other_graphs_and_background_writes_proceed(api, monkeypatch):
     sent, _, store = api(lambda: rows({"holder": "me"}))
     second = HydraDBCloudStore("acme", api_key=KEY, uri=store.uri)
-    yield sent, store, second
-    run(second.close())
-
-
-def test_a_background_task_takes_a_fresh_lease_after_the_write_ends(lease_clients, monkeypatch):
-    sent, store, second = lease_clients
-
-    monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 300)
-
-    async def write():
-        ended = asyncio.Event()
-
-        async def later():
-            await ended.wait()
-            for client in (store, second):
-                async with client.transaction() as tx:
-                    await tx.upsert_node("default", "Entity", "x", {"id": "x"})
-
-        async with store.transaction():
-            task = asyncio.create_task(later())
-        await asyncio.sleep(0.4)
-        ended.set()
-        await task
-
-    run(write())
-    assert sum(r["query"].startswith("MERGE (l:_SgLease") for r in sent) == 3
-
-
-def test_a_joined_write_stops_when_its_owner_exits(lease_clients):
-    sent, store, second = lease_clients
+    other = HydraDBCloudStore("other", api_key=KEY, uri=store.uri)
 
     async def write():
         joined, released = asyncio.Event(), asyncio.Event()
@@ -186,39 +156,40 @@ def test_a_joined_write_stops_when_its_owner_exits(lease_clients):
                 await released.wait()
                 await tx.run_cypher("CREATE (:Late)")
 
-        async with store.transaction():
-            task = asyncio.create_task(child())
-            await asyncio.wait_for(joined.wait(), 5)
-        released.set()
-        with pytest.raises(TransientError) as raised:
-            await task
-        assert raised.value.code == "write_conflict"
+        async def later():
+            await released.wait()
+            for client in (store, second):
+                async with client.transaction() as tx:
+                    await tx.run_cypher("CREATE (:Fresh)")
 
-    run(write())
-    assert not any("CREATE (:Late)" in r["query"] for r in sent)
-    assert sum(r["query"].startswith("MERGE (l:_SgLease") for r in sent) == 1
-
-
-def test_a_lost_lease_only_blocks_writes_to_its_graph(lease_clients, monkeypatch):
-    sent, store, second = lease_clients
-    other = HydraDBCloudStore("other", api_key=KEY, uri=store.uri)
-
-    async def write():
         term = hydradb_cloud._WRITE_LEASE_MS
         monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", 0)
         async with store.transaction():
             monkeypatch.setattr(hydradb_cloud, "_WRITE_LEASE_MS", term)
             async with other.transaction() as tx:
                 await tx.run_cypher("CREATE (:Allowed)")
-                with pytest.raises(TransientError) as raised:
-                    async with second.transaction() as joined:
-                        await joined.run_cypher("CREATE (:Late)")
-                assert raised.value.code == "write_conflict"
+                with pytest.raises(TransientError) as expired:
+                    async with second.transaction() as bad:
+                        await bad.run_cypher("CREATE (:Expired)")
+                assert expired.value.code == "write_conflict"
+            child_task, bg_task = asyncio.create_task(child()), asyncio.create_task(later())
+            await asyncio.wait_for(joined.wait(), 5)
+        released.set()
+        with pytest.raises(TransientError) as closed:
+            await child_task
+        assert closed.value.code == "write_conflict"
+        await bg_task
 
     try:
         run(write())
-        assert [r["database"] for r in sent if "_SgLease" not in r["query"]] == ["other"]
+        assert [(r["database"], r["query"]) for r in sent if "_SgLease" not in r["query"]] == [
+            ("other", "CREATE (:Allowed)"),
+            ("acme", "CREATE (:Fresh)"),
+            ("acme", "CREATE (:Fresh)"),
+        ]
+        assert sum(r["query"].startswith("MERGE (l:_SgLease") for r in sent) == 4
     finally:
+        run(second.close())
         run(other.close())
 
 

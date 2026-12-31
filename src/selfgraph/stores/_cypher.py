@@ -588,15 +588,15 @@ class QueueLock:
         token.set_result(None)
 
 
-_LEASES: ContextVar[tuple[dict[object, dict[str, float]], ...]] = ContextVar("selfgraph_leases", default=())
+_LEASES: ContextVar[tuple[dict[object, dict[str, Any]], ...]] = ContextVar("selfgraph_leases", default=())
 
 
 @contextmanager
-def with_lease(scope: object, state: dict[str, float], *, owner: bool = True) -> Iterator[None]:
+def with_lease(scope: object, state: dict[str, Any], *, owner: bool = True) -> Iterator[None]:
     """Share a lease until the write ends, including in tasks that inherit its context.
 
     @param scope (object): the server graph shared by the clients.
-    @param state (dict[str, float]): the deadline updated by lease renewals.
+    @param state (dict[str, Any]): the deadline updated by lease renewals and closed flag set on exit.
     @param owner (bool): only the acquiring transaction closes the lease for all joined writes.
     @return (Iterator[None]): the lifetime of this transaction's reference to the lease.
     """
@@ -611,11 +611,11 @@ def with_lease(scope: object, state: dict[str, float], *, owner: bool = True) ->
         _LEASES.reset(token)
 
 
-def lease_for(scope: object) -> dict[str, float] | None:
+def lease_for(scope: object) -> dict[str, Any] | None:
     """Find a graph's active lease, ignoring writes that have ended in the parent task.
 
     @param scope (object): the server graph shared by the clients.
-    @return (dict[str, float] | None): the lease state if the graph is held.
+    @return (dict[str, Any] | None): the lease state if the graph is held.
     """
     return next((held[scope] for held in reversed(_LEASES.get()) if scope in held), None)
 
@@ -672,7 +672,7 @@ class AutoCommitStore(CypherRunner):
         @return (bool): True inside a write on this store or its server graph.
         """
         scope = self._scope()
-        return any(scope in hold for hold in _IN_WRITE.get())
+        return lease_for(scope) is not None or any(scope in hold for hold in _IN_WRITE.get())
 
     @asynccontextmanager
     async def _turn(self):

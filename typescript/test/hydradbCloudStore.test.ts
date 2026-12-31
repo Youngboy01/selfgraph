@@ -126,61 +126,41 @@ describe("HydraDBCloudStore", () => {
     await second.close();
   });
 
-  it("takes a fresh lease in a background task after the write ends", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
-    const { sent, store } = await api(() => rows({ holder: "me" }));
-    const second = new HydraDBCloudStore("acme", { api_key: KEY, uri: store.uri });
-    const events = new EventEmitter();
-    let task!: Promise<void>;
-    await store.transaction(async () => {
-      task = once(events, "released").then(async () => {
-        for (const client of [store, second]) {
-          await client.transaction((tx) => tx.upsertNode("default", "Entity", "x", { id: "x" }));
-        }
-      });
-    });
-    vi.advanceTimersByTime(60_000);
-    events.emit("released");
-    await task;
-    expect(sent.filter(({ query }) => query.startsWith("MERGE (l:_SgLease"))).toHaveLength(3);
-    await second.close();
-  });
-
-  it("stops a joined write when its owner exits", async () => {
-    const { sent, store } = await api(() => rows({ holder: "me" }));
-    const second = new HydraDBCloudStore("acme", { api_key: KEY, uri: store.uri });
-    const events = new EventEmitter();
-    const ready = once(events, "joined");
-    let task!: Promise<void>;
-    await store.transaction(async () => {
-      task = second.transaction(async (tx) => {
-        events.emit("joined");
-        await once(events, "released");
-        await tx.runCypher("CREATE (:Late)");
-      });
-      await ready;
-    });
-    events.emit("released");
-    await expect(task).rejects.toMatchObject({ code: "write_conflict" });
-    expect(sent.some(({ query }) => query.includes("CREATE (:Late)"))).toBe(false);
-    expect(sent.filter(({ query }) => query.startsWith("MERGE (l:_SgLease"))).toHaveLength(1);
-    await second.close();
-  });
-
-  it("blocks writes only on the graph that lost its lease", async () => {
+  it("isolates graphs, stops joined writes on owner exit, and gives background tasks fresh leases", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
     const { sent, store } = await api(() => rows({ holder: "me" }));
     const second = new HydraDBCloudStore("acme", { api_key: KEY, uri: store.uri });
     const other = new HydraDBCloudStore("other", { api_key: KEY, uri: store.uri });
+    const events = new EventEmitter();
+    let [joined, bg] = [Promise.resolve(), Promise.resolve()];
     await store.transaction(async () => {
       vi.advanceTimersByTime(60_000);
       await other.transaction(async (tx) => {
         await tx.runCypher("CREATE (:Allowed)");
-        const late = second.transaction((joined) => joined.runCypher("CREATE (:Late)"));
-        await expect(late).rejects.toMatchObject({ code: "write_conflict" });
+        await expect(second.transaction((j) => j.runCypher("CREATE (:Expired)"))).rejects.toMatchObject({
+          code: "write_conflict",
+        });
       });
+      const ready = once(events, "joined");
+      joined = second.transaction(async (tx) => {
+        events.emit("joined");
+        await once(events, "released");
+        await tx.runCypher("CREATE (:Late)");
+      });
+      bg = once(events, "released").then(async () => {
+        for (const client of [store, second]) await client.transaction((tx) => tx.runCypher("CREATE (:Fresh)"));
+      });
+      await ready;
     });
-    expect(sent.filter(({ query }) => !query.includes("_SgLease")).map(({ to }) => to[2])).toEqual(["other"]);
+    events.emit("released");
+    await expect(joined).rejects.toMatchObject({ code: "write_conflict" });
+    await bg;
+    expect(sent.filter(({ query }) => !query.includes("_SgLease")).map(({ to, query }) => [to[2], query])).toEqual([
+      ["other", "CREATE (:Allowed)"],
+      ["acme", "CREATE (:Fresh)"],
+      ["acme", "CREATE (:Fresh)"],
+    ]);
+    expect(sent.filter(({ query }) => query.startsWith("MERGE (l:_SgLease"))).toHaveLength(4);
     await second.close();
     await other.close();
   });

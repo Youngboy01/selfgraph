@@ -522,6 +522,15 @@ _LEASE_ID = _sk("", "selfgraph:write-lock")
 _INIT_ID = _sk("", "selfgraph:init")
 
 
+def _stops_drain(exc: BaseException | None) -> bool:
+    """Whether a drain failure must stop further queued writes from being sent.
+
+    @param exc (BaseException | None): the failure to inspect.
+    @return (bool): True for a read timeout or a lost write lease.
+    """
+    return exc is not None and (NO_REPLY in str(exc) or (isinstance(exc, StoreError) and exc.code == "write_conflict"))
+
+
 class _WriteQueue:
     def __init__(self, store: HydraDBStore) -> None:
         self.store: HydraDBStore | None = store
@@ -768,10 +777,14 @@ class HydraDBStore(AutoCommitStore):
         A failure is also kept for the transaction to raise, so it is never lost to a caller that drops it.
 
         @param queue (_WriteQueue): the queue of this transaction.
-        @return (None): nothing; raises the first error of the first wave that fails, skipping later waves, or its read
-            timeout when it has one, since that write may have landed and must not be retried.
+        @return (None): nothing; stops at the first failing batch. Raise a no-reply timeout first, then a write
+            conflict, otherwise the first error in the batch.
         """
         async with queue.draining:
+            if _stops_drain(queue.failure):
+                self._take_queued(queue)
+                assert queue.failure is not None
+                raise queue.failure
             queued = self._take_queued(queue)
             waves: list[tuple[list[tuple[str, dict]], set[int], set[int]]] = []
             for query, params, writes, needs in queued:
@@ -789,8 +802,12 @@ class HydraDBStore(AutoCommitStore):
                     results = await asyncio.gather(*(self._exec(q, p) for q, p in batch), return_exceptions=True)
                     failures = [res for res in results if isinstance(res, BaseException)]
                     if failures:
-                        failure = next((exc for exc in failures if NO_REPLY in str(exc)), failures[0])
-                        queue.failure = queue.failure or failure
+                        failure = next(
+                            (exc for exc in failures if NO_REPLY in str(exc)),
+                            next((exc for exc in failures if _stops_drain(exc)), failures[0]),
+                        )
+                        if queue.failure is None or (_stops_drain(failure) and not _stops_drain(queue.failure)):
+                            queue.failure = failure
                         raise failure
 
     async def _lease(self) -> dict | None:
@@ -934,6 +951,23 @@ class HydraDBStore(AutoCommitStore):
                     return
                 state["until"] = started + _WRITE_LEASE_MS / 1000
 
+    async def _drain_all(self, queue: _WriteQueue) -> None:
+        """Drain queued writes until empty, then detach the queue with no await in between.
+
+        @param queue (_WriteQueue): the queue of this transaction.
+        @return (None): nothing; stops immediately on read timeout or lease loss, leaving other errors on queue.failure.
+        """
+        try:
+            while queue.queued or queue.draining.locked():
+                try:
+                    await self._drain(queue)
+                except Exception as exc:
+                    if _stops_drain(exc):
+                        self._take_queued(queue)
+                        raise
+        finally:
+            queue.store = None
+
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[HydraDBStore]:
         """Run one write at a time on this store, running its queued writes before it ends, even when it fails.
@@ -954,10 +988,8 @@ class HydraDBStore(AutoCommitStore):
                 raise
             finally:
                 try:
-                    while queue.queued or queue.draining.locked():
-                        await self._drain(queue)
+                    await self._drain_all(queue)
                 finally:
-                    queue.store = None
                     _QUEUES.reset(token)
             if queue.failure is not None:
                 raise queue.failure

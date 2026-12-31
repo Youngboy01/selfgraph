@@ -443,7 +443,7 @@ const inWrite = new AsyncLocalStorage<readonly Hold[]>();
 const writeQueues = new WeakMap<object, Promise<unknown>>();
 
 type LeaseState = { until: number; closed?: boolean };
-type HeldLease = { scope: unknown; state?: LeaseState };
+type HeldLease = { scope: unknown; state?: LeaseState; owner?: boolean };
 const leases = new AsyncLocalStorage<readonly HeldLease[]>();
 
 /**
@@ -455,13 +455,27 @@ const leases = new AsyncLocalStorage<readonly HeldLease[]>();
  * @return (Promise<T>): the result of the write.
  */
 export async function withLease<T>(scope: unknown, state: LeaseState, fn: () => Promise<T>, owner = true): Promise<T> {
-  const held: HeldLease = { scope, state };
+  const held: HeldLease = { scope, state, owner };
   try {
     return await leases.run([...(leases.getStore() ?? []), held], fn);
   } finally {
     if (owner) state.closed = true;
     delete held.state;
   }
+}
+
+/**
+ * Close the active owner lease and write hold for a scope synchronously before async unwinding.
+ * @param scope (unknown): the server graph whose owning write is finishing.
+ * @return (void): nothing.
+ */
+export function closeLease(scope: unknown): void {
+  const held = leases.getStore()?.findLast((entry) => entry.scope === scope && entry.state !== undefined);
+  if (!held?.owner || !held.state) return;
+  held.state.closed = true;
+  delete held.state;
+  const hold = inWrite.getStore()?.findLast((entry) => entry.open && entry.scope === scope);
+  if (hold) hold.open = false;
 }
 
 /**
@@ -496,7 +510,7 @@ export function checkLease(scope: unknown, target: string): void {
  */
 function joinsWrite(store: AutoCommit): boolean {
   const scope = store.writeScope();
-  return (inWrite.getStore() ?? []).some((hold) => hold.open && hold.scope === scope);
+  return leaseFor(scope) !== undefined || (inWrite.getStore() ?? []).some((hold) => hold.open && hold.scope === scope);
 }
 
 /**
